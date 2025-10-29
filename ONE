@@ -1,0 +1,380 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  onAuthStateChanged, 
+  signInWithCustomToken 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  onSnapshot, 
+  addDoc, 
+  updateDoc, 
+  deleteDoc, 
+  doc,
+  setLogLevel
+} from 'firebase/firestore';
+import { Trash2, Edit, Save, XCircle } from 'lucide-react';
+
+// --- الإعدادات الأولية ---
+
+// جلب إعدادات Firebase من البيئة
+const firebaseConfig = typeof __firebase_config !== 'undefined' 
+  ? JSON.parse(__firebase_config) 
+  : {};
+
+// جلب معرف التطبيق من البيئة
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// تهيئة Firebase
+const app = initializeApp(firebaseConfig);
+const dbGlobal = getFirestore(app);
+const authGlobal = getAuth(app);
+
+// تفعيل سجلات Debugging
+try {
+  setLogLevel('debug');
+} catch (e) {
+  console.log("Failed to set log level:", e);
+}
+
+// تعريف أعمدة لوحة المهام
+const columns = [
+  { id: 'todo', title: 'مهام جديدة', color: 'bg-blue-100', titleColor: 'text-blue-800' },
+  { id: 'inprogress', title: 'قيد التنفيذ', color: 'bg-yellow-100', titleColor: 'text-yellow-800' },
+  { id: 'done', title: 'مهام مكتملة', color: 'bg-green-100', titleColor: 'text-green-800' },
+];
+
+/**
+ * المكون الرئيسي للتطبيق
+ */
+export default function App() {
+  // --- الحالة (State) ---
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [tasks, setTasks] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  // حالة النموذج لإضافة مهمة جديدة
+  const [newTaskContent, setNewTaskContent] = useState('');
+  const [newTaskStatus, setNewTaskStatus] = useState('todo'); // الحالة الافتراضية
+
+  // حالة تعديل مهمة موجودة
+  const [editingTaskId, setEditingTaskId] = useState(null);
+  const [editingTaskContent, setEditingTaskContent] = useState('');
+  
+  // مرجع لمجموعة المهام في Firestore
+  const [tasksColRef, setTasksColRef] = useState(null);
+
+  // --- التأثيرات (Effects) ---
+
+  // 1. تهيئة Firebase وتسجيل الدخول
+  useEffect(() => {
+    setDb(dbGlobal);
+    setAuth(authGlobal);
+
+    const unsubscribe = onAuthStateChanged(authGlobal, async (user) => {
+      if (user) {
+        setUserId(user.uid);
+      } else {
+        try {
+          // محاولة تسجيل الدخول باستخدام التوكن المخصص إذا كان موجودًا
+          if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+            await signInWithCustomToken(authGlobal, __initial_auth_token);
+          } else {
+            // وإلا، تسجيل الدخول كمجهول
+            await signInAnonymously(authGlobal);
+          }
+        } catch (authError) {
+          console.error("خطأ في تسجيل الدخول:", authError);
+          setError("لم نتمكن من تسجيل دخولك. قد لا تعمل المزامنة.");
+        }
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // 2. إعداد مرجع المجموعة عند جاهزية المستخدم و Firestore
+  useEffect(() => {
+    if (db && userId) {
+      // استخدام مسار عام لمشاركة البيانات بين جميع مستخدمي التطبيق
+      const ref = collection(db, `/artifacts/${appId}/public/data/tasks`);
+      setTasksColRef(ref);
+    }
+  }, [db, userId]);
+
+  // 3. الاستماع للتغييرات الحية في المهام
+  useEffect(() => {
+    if (!tasksColRef) return;
+
+    setLoading(true);
+    const unsubscribe = onSnapshot(tasksColRef, (querySnapshot) => {
+      const allTasks = querySnapshot.docs.map(doc => ({
+        id: doc.id,
+        ...doc.data()
+      }));
+      setTasks(allTasks);
+      setLoading(false);
+    }, (snapshotError) => {
+      console.error("خطأ في جلب المهام:", snapshotError);
+      setError("حدث خطأ أثناء تحميل المهام. حاول تحديث الصفحة.");
+      setLoading(false);
+    });
+
+    // تنظيف الاشتراك عند إغلاق المكون
+    return () => unsubscribe();
+  }, [tasksColRef]);
+
+  // --- دوال معالجة الأحداث ---
+
+  /**
+   * إضافة مهمة جديدة
+   */
+  const handleAddTask = async (e) => {
+    e.preventDefault();
+    if (!newTaskContent.trim() || !tasksColRef) return;
+
+    try {
+      await addDoc(tasksColRef, {
+        content: newTaskContent,
+        status: newTaskStatus
+      });
+      setNewTaskContent('');
+      setNewTaskStatus('todo'); // إعادة التعيين للافتراضي
+    } catch (e) {
+      console.error("خطأ في إضافة المهمة:", e);
+      setError("لم نتمكن من إضافة المهمة.");
+    }
+  };
+
+  /**
+   * حذف مهمة
+   */
+  const handleDeleteTask = async (taskId) => {
+    // لا نستخدم window.confirm لأنه قد لا يعمل
+    // يمكنك إضافة نافذة تأكيد منبثقة مخصصة هنا إذا أردت
+    if (!db) return;
+    try {
+      const taskDocRef = doc(db, `/artifacts/${appId}/public/data/tasks`, taskId);
+      await deleteDoc(taskDocRef);
+    } catch (e) {
+      console.error("خطأ في حذف المهمة:", e);
+      setError("لم نتمكن من حذف المهمة.");
+    }
+  };
+
+  /**
+   * بدء تعديل مهمة
+   */
+  const startEditing = (task) => {
+    setEditingTaskId(task.id);
+    setEditingTaskContent(task.content);
+  };
+
+  /**
+   * إلغاء التعديل
+   */
+  const cancelEditing = () => {
+    setEditingTaskId(null);
+    setEditingTaskContent('');
+  };
+
+  /**
+   * حفظ التعديل
+   */
+  const saveEdit = async (taskId) => {
+    if (!editingTaskContent.trim() || !db) return;
+    try {
+      const taskDocRef = doc(db, `/artifacts/${appId}/public/data/tasks`, taskId);
+      await updateDoc(taskDocRef, {
+        content: editingTaskContent
+      });
+      cancelEditing(); // إغلاق وضع التعديل
+    } catch (e) {
+      console.error("خطأ في تحديث المهمة:", e);
+      setError("لم نتمكن من حفظ التعديل.");
+    }
+  };
+  
+  // --- دوال السحب والإفلات (Drag & Drop) ---
+
+  const onDragStart = (e, taskId) => {
+    e.dataTransfer.setData("taskId", taskId);
+  };
+
+  const onDragOver = (e) => {
+    e.preventDefault(); // ضروري للسماح بالإفلات
+  };
+
+  const onDrop = async (e, newStatus) => {
+    e.preventDefault();
+    if (!db) return;
+    
+    const taskId = e.dataTransfer.getData("taskId");
+    
+    // منع إفلات المهمة في نفس العمود
+    const task = tasks.find(t => t.id === taskId);
+    if (task && task.status === newStatus) return;
+
+    try {
+      const taskDocRef = doc(db, `/artifacts/${appId}/public/data/tasks`, taskId);
+      await updateDoc(taskDocRef, {
+        status: newStatus
+      });
+    } catch (e) {
+      console.error("خطأ في نقل المهمة:", e);
+      setError("لم نتمكن من نقل المهمة.");
+    }
+  };
+
+  // --- العرض (Render) ---
+  return (
+    <div dir="rtl" className="bg-gray-100 min-h-screen p-4 md:p-8 font-sans text-gray-800">
+      <div className="max-w-7xl mx-auto">
+        
+        {/* رأس الصفحة */}
+        <header className="mb-6">
+          <h1 className="text-3xl font-bold text-gray-900">لوحة مهام الفريق</h1>
+          {userId && (
+            <p className="text-xs text-gray-500 mt-1">
+              معرّف المستخدم: <span className="font-mono">{userId}</span> (مشترك بين الفريق)
+            </p>
+          )}
+        </header>
+
+        {/* عرض رسالة الخطأ */}
+        {error && (
+          <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded-lg relative mb-4" role="alert">
+            <strong className="font-bold">خطأ: </strong>
+            <span className="block sm:inline">{error}</span>
+            <span className="absolute top-0 bottom-0 right-0 px-4 py-3" onClick={() => setError(null)}>
+              <XCircle className="h-6 w-6 text-red-700 cursor-pointer" />
+            </span>
+          </div>
+        )}
+
+        {/* نموذج إضافة مهمة جديدة */}
+        <form onSubmit={handleAddTask} className="bg-white p-4 rounded-lg shadow-md mb-8 flex flex-col sm:flex-row gap-3">
+          <input
+            type="text"
+            value={newTaskContent}
+            onChange={(e) => setNewTaskContent(e.target.value)}
+            placeholder="أضف مهمة جديدة..."
+            className="flex-grow p-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+            required
+          />
+          <select
+            value={newTaskStatus}
+            onChange={(e) => setNewTaskStatus(e.target.value)}
+            className="p-2 border border-gray-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+          >
+            {columns.map(col => (
+              <option key={col.id} value={col.id}>{col.title}</option>
+            ))}
+          </select>
+          <button
+            type="submit"
+            className="bg-blue-600 text-white px-5 py-2 rounded-lg font-semibold hover:bg-blue-700 transition duration-200 shadow"
+          >
+            إضافة مهمة
+          </button>
+        </form>
+
+        {/* عرض حالة التحميل */}
+        {loading && (
+          <div className="text-center p-10">
+            <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
+            <p className="mt-2 text-gray-600">جاري تحميل المهام...</p>
+          </div>
+        )}
+
+        {/* لوحة المهام (Kanban Board) */}
+        {!loading && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {columns.map(column => (
+              <div
+                key={column.id}
+                className={`${column.color} rounded-lg p-4 shadow-inner`}
+                onDragOver={onDragOver}
+                onDrop={(e) => onDrop(e, column.id)}
+              >
+                {/* رأس العمود */}
+                <h2 className={`text-lg font-bold mb-4 p-2 rounded-md ${column.titleColor} ${column.color.replace('100', '200')}`}>
+                  {column.title}
+                </h2>
+
+                {/* قائمة المهام */}
+                <div className="space-y-3 min-h-[200px]">
+                  {tasks
+                    .filter(task => task.status === column.id)
+                    .map(task => (
+                      <div
+                        key={task.id}
+                        draggable
+                        onDragStart={(e) => onDragStart(e, task.id)}
+                        className="bg-white p-4 rounded-lg shadow-md cursor-grab active:cursor-grabbing"
+                      >
+                        {editingTaskId === task.id ? (
+                          // --- وضع التعديل ---
+                          <div className="space-y-2">
+                            <input
+                              type="text"
+                              value={editingTaskContent}
+                              onChange={(e) => setEditingTaskContent(e.target.value)}
+                              className="w-full p-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            />
+                            <div className="flex gap-2">
+                              <button
+                                onClick={() => saveEdit(task.id)}
+                                className="bg-green-500 text-white p-2 rounded-lg hover:bg-green-600"
+                                title="حفظ"
+                              >
+                                <Save className="h-4 w-4" />
+                              </button>
+                              <button
+                                onClick={cancelEditing}
+                                className="bg-gray-300 text-gray-700 p-2 rounded-lg hover:bg-gray-400"
+                                title="إلغاء"
+                              >
+                                <XCircle className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          // --- وضع العرض ---
+                          <div className="flex justify-between items-start gap-2">
+                            <p className="flex-grow break-words text-gray-800">{task.content}</p>
+                            <div className="flex-shrink-0 flex gap-2">
+                              <button
+                                onClick={() => startEditing(task)}
+                                className="text-gray-500 hover:text-blue-600"
+                                title="تعديل"
+                              >
+                                <Edit className="h-4 w-4" />
+                              </button>
+                              <button
+                                onClick={() => handleDeleteTask(task.id)}
+                                className="text-gray-500 hover:text-red-600"
+                                title="حذف"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
